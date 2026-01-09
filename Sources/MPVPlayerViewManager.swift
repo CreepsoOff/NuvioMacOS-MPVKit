@@ -19,4 +19,20 @@ class MPVPlayerViewManager: RCTViewManager {
             }
         }
     }
+
+    @objc func setAudioTrack(_ node: NSNumber, trackId: NSNumber) {
+        DispatchQueue.main.async {
+            if let view = self.bridge.uiManager.view(forReactTag: node) as? MPVPlayerView {
+                view.setAudioTrack(trackId.intValue)
+            }
+        }
+    }
+
+    @objc func setTextTrack(_ node: NSNumber, trackId: NSNumber) {
+        DispatchQueue.main.async {
+            if let view = self.bridge.uiManager.view(forReactTag: node) as? MPVPlayerView {
+                view.setTextTrack(trackId.intValue)
+            }
+        }
+    }
 }
