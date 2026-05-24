@@ -11,6 +11,8 @@ final class NuvioPlayerWindow {
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
     private var gestureDismissWork: DispatchWorkItem?
+    private let mouseWakeThreshold: CGFloat = 8
+    private var lastControlMousePoint: NSPoint?
 
     func show() {
         DispatchQueue.main.async { [self] in
@@ -76,6 +78,12 @@ final class NuvioPlayerWindow {
                 },
                 onFetchAddonSubtitles: { [weak self] in
                     self?.state.addonSubtitlesFetchRequested = true
+                },
+                onSubmitIntro: { [weak self] segmentType, startSec, endSec in
+                    self?.state.submitIntroSegmentType = segmentType
+                    self?.state.submitIntroStartSec = startSec
+                    self?.state.submitIntroEndSec = endSec
+                    self?.state.submitIntroRequested = true
                 }
             )
             hostingView = NSHostingView(rootView: controlsView)
@@ -109,7 +117,14 @@ final class NuvioPlayerWindow {
             }
 
             mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-                self?.handleMouseMoved()
+                guard let self else { return event }
+                if self.isMouseEventInsidePlayer(event) {
+                    self.handleMouseMoved(event)
+                } else if self.state.cursorHidden {
+                    NSCursor.unhide()
+                    self.state.cursorHidden = false
+                    self.lastControlMousePoint = nil
+                }
                 return event
             }
         }
@@ -134,17 +149,34 @@ final class NuvioPlayerWindow {
             mpvView?.destroyPlayer()
             containerView?.removeFromSuperview()
             containerView = nil
+            lastControlMousePoint = nil
             state.isClosed = true
             NSCursor.unhide()
         }
     }
 
-    func handleMouseMoved() {
+    func handleMouseMoved(_ event: NSEvent? = nil) {
+        if state.controlsLocked {
+            return
+        }
+        guard let point = currentMousePointInPlayer(event), hasMeaningfulMouseMovement(to: point) else { return }
         showControls()
         scheduleHideControls()
     }
 
+    func handleMouseExited() {
+        lastControlMousePoint = nil
+        if state.cursorHidden {
+            NSCursor.unhide()
+            state.cursorHidden = false
+        }
+    }
+
     func handleMouseClicked() {
+        if state.controlsLocked {
+            state.lockedOverlayVisible = true
+            return
+        }
         if state.controlsVisible {
             hideControlsNow()
         } else {
@@ -154,6 +186,14 @@ final class NuvioPlayerWindow {
     }
 
     func handleKeyDown(_ event: NSEvent) -> Bool {
+        if state.controlsLocked {
+            if event.keyCode == 53 {
+                close()
+                return true
+            }
+            state.lockedOverlayVisible = true
+            return true
+        }
         switch event.keyCode {
         case 53:
             close()
@@ -200,6 +240,7 @@ final class NuvioPlayerWindow {
     private func syncStateFromMPV() {
         guard mpvView != nil, mpvView.mpv != nil else { return }
         mpvView.refreshPlaybackState()
+        mpvView.refreshTracks()
         state.isLoading = mpvView.isPlayerLoading
         state.isPlaying = mpvView.isPlayerPlaying
         state.isEnded = mpvView.isPlayerEnded
@@ -236,6 +277,10 @@ final class NuvioPlayerWindow {
     }
 
     private func showControls() {
+        if state.controlsLocked {
+            state.lockedOverlayVisible = true
+            return
+        }
         state.controlsVisible = true
         if state.cursorHidden {
             NSCursor.unhide()
@@ -246,8 +291,12 @@ final class NuvioPlayerWindow {
     private func hideControlsNow() {
         hideTimer?.invalidate()
         hideTimer = nil
+        if state.controlsLocked {
+            return
+        }
         state.controlsVisible = false
-        if !state.cursorHidden {
+        lastControlMousePoint = currentMousePointInPlayer()
+        if !state.cursorHidden && isCurrentMouseInsidePlayer() {
             NSCursor.hide()
             state.cursorHidden = true
         }
@@ -255,15 +304,54 @@ final class NuvioPlayerWindow {
 
     private func scheduleHideControls() {
         hideTimer?.invalidate()
+        if state.controlsLocked {
+            return
+        }
         hideTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
             guard let self, self.state.isPlaying else { return }
-            if self.state.showSubtitlePanel || self.state.showAudioPanel || self.state.showSourcesPanel || self.state.showEpisodesPanel { return }
+            if self.state.showSubtitlePanel || self.state.showAudioPanel || self.state.showSourcesPanel || self.state.showEpisodesPanel || self.state.showSubmitIntroPanel { return }
             self.state.controlsVisible = false
-            if !self.state.cursorHidden {
+            self.lastControlMousePoint = self.currentMousePointInPlayer()
+            if !self.state.cursorHidden && self.isCurrentMouseInsidePlayer() {
                 NSCursor.hide()
                 self.state.cursorHidden = true
             }
         }
+    }
+
+    private func isMouseEventInsidePlayer(_ event: NSEvent) -> Bool {
+        currentMousePointInPlayer(event) != nil
+    }
+
+    private func isCurrentMouseInsidePlayer() -> Bool {
+        currentMousePointInPlayer() != nil
+    }
+
+    private func currentMousePointInPlayer(_ event: NSEvent? = nil) -> NSPoint? {
+        guard let containerView else { return nil }
+        if let event {
+            guard event.window === containerView.window else { return nil }
+            let point = containerView.convert(event.locationInWindow, from: nil)
+            return containerView.bounds.contains(point) ? point : nil
+        }
+        guard let window = containerView.window else { return nil }
+        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let point = containerView.convert(windowPoint, from: nil)
+        return containerView.bounds.contains(point) ? point : nil
+    }
+
+    private func hasMeaningfulMouseMovement(to point: NSPoint) -> Bool {
+        guard let lastPoint = lastControlMousePoint else {
+            lastControlMousePoint = point
+            return state.controlsVisible
+        }
+        let dx = point.x - lastPoint.x
+        let dy = point.y - lastPoint.y
+        if dx * dx + dy * dy < mouseWakeThreshold * mouseWakeThreshold {
+            return false
+        }
+        lastControlMousePoint = point
+        return true
     }
 }
 
@@ -281,7 +369,11 @@ final class PlayerContainerView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        playerWindow?.handleMouseMoved()
+        playerWindow?.handleMouseMoved(event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        playerWindow?.handleMouseExited()
     }
 
     override func mouseDown(with event: NSEvent) {

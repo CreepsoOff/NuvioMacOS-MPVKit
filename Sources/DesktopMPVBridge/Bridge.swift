@@ -13,10 +13,23 @@ private func player(_ ptr: UnsafeMutableRawPointer) -> NuvioPlayerWindow {
     return Unmanaged<NuvioPlayerWindow>.fromOpaque(ptr).takeUnretainedValue()
 }
 
+private func onMainSync(_ work: () -> Void) {
+    if Thread.isMainThread {
+        work()
+    } else {
+        DispatchQueue.main.sync(execute: work)
+    }
+}
+
 @_cdecl("nuvio_player_create")
 public func nuvio_player_create() -> UnsafeMutableRawPointer {
     let p = NuvioPlayerWindow()
     return Unmanaged.passRetained(p).toOpaque()
+}
+
+@_cdecl("nuvio_player_prewarm")
+public func nuvio_player_prewarm() {
+    NuvioPlayerPrewarmer.shared.prewarm()
 }
 
 @_cdecl("nuvio_player_destroy")
@@ -65,6 +78,12 @@ public func nuvio_player_set_has_video_id(_ ptr: UnsafeMutableRawPointer, _ valu
 public func nuvio_player_set_is_series(_ ptr: UnsafeMutableRawPointer, _ value: Bool) {
     let p = player(ptr)
     DispatchQueue.main.async { p.state.isSeries = value }
+}
+
+@_cdecl("nuvio_player_set_submit_intro_enabled")
+public func nuvio_player_set_submit_intro_enabled(_ ptr: UnsafeMutableRawPointer, _ enabled: Bool) {
+    let p = player(ptr)
+    DispatchQueue.main.async { p.state.canSubmitIntro = enabled }
 }
 
 @_cdecl("nuvio_player_load_file")
@@ -347,6 +366,31 @@ public func nuvio_player_pop_next_episode_pressed(_ ptr: UnsafeMutableRawPointer
     return false
 }
 
+@_cdecl("nuvio_player_pop_submit_intro_requested")
+public func nuvio_player_pop_submit_intro_requested(_ ptr: UnsafeMutableRawPointer) -> Bool {
+    let p = player(ptr)
+    if p.state.submitIntroRequested {
+        p.state.submitIntroRequested = false
+        return true
+    }
+    return false
+}
+
+@_cdecl("nuvio_player_get_submit_intro_segment_type")
+public func nuvio_player_get_submit_intro_segment_type(_ ptr: UnsafeMutableRawPointer) -> UnsafePointer<CChar>? {
+    return retainAndReturn(player(ptr).state.submitIntroSegmentType)
+}
+
+@_cdecl("nuvio_player_get_submit_intro_start_sec")
+public func nuvio_player_get_submit_intro_start_sec(_ ptr: UnsafeMutableRawPointer) -> Double {
+    return player(ptr).state.submitIntroStartSec
+}
+
+@_cdecl("nuvio_player_get_submit_intro_end_sec")
+public func nuvio_player_get_submit_intro_end_sec(_ ptr: UnsafeMutableRawPointer) -> Double {
+    return player(ptr).state.submitIntroEndSec
+}
+
 @_cdecl("nuvio_player_is_addon_subtitles_fetch_requested")
 public func nuvio_player_is_addon_subtitles_fetch_requested(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let p = player(ptr)
@@ -508,6 +552,75 @@ public func nuvio_player_pop_episode_back(_ ptr: UnsafeMutableRawPointer) -> Boo
     return v
 }
 
+@_cdecl("nuvio_player_begin_source_data_update")
+public func nuvio_player_begin_source_data_update(_ ptr: UnsafeMutableRawPointer) {
+    let p = player(ptr)
+    p.state.pendingSourceStreams = []
+    p.state.pendingSourceAddonGroups = []
+}
+
+@_cdecl("nuvio_player_stage_source_stream")
+public func nuvio_player_stage_source_stream(
+    _ ptr: UnsafeMutableRawPointer,
+    _ id: UnsafePointer<CChar>,
+    _ label: UnsafePointer<CChar>,
+    _ subtitle: UnsafePointer<CChar>?,
+    _ addonName: UnsafePointer<CChar>,
+    _ addonId: UnsafePointer<CChar>,
+    _ url: UnsafePointer<CChar>,
+    _ videoSize: Int64,
+    _ isCurrent: Bool
+) {
+    let info = NuvioStreamInfo(
+        id: String(cString: id),
+        label: String(cString: label),
+        subtitle: subtitle.map { String(cString: $0) },
+        addonName: String(cString: addonName),
+        addonId: String(cString: addonId),
+        url: String(cString: url),
+        videoSize: videoSize,
+        isCurrent: isCurrent
+    )
+    player(ptr).state.pendingSourceStreams.append(info)
+}
+
+@_cdecl("nuvio_player_stage_source_addon_group")
+public func nuvio_player_stage_source_addon_group(
+    _ ptr: UnsafeMutableRawPointer,
+    _ id: UnsafePointer<CChar>,
+    _ addonName: UnsafePointer<CChar>,
+    _ addonId: UnsafePointer<CChar>,
+    _ isLoading: Bool,
+    _ hasError: Bool
+) {
+    let info = NuvioAddonGroupInfo(
+        id: String(cString: id),
+        addonName: String(cString: addonName),
+        addonId: String(cString: addonId),
+        isLoading: isLoading,
+        hasError: hasError
+    )
+    player(ptr).state.pendingSourceAddonGroups.append(info)
+}
+
+@_cdecl("nuvio_player_commit_source_data_update")
+public func nuvio_player_commit_source_data_update(
+    _ ptr: UnsafeMutableRawPointer,
+    _ loading: Bool,
+    _ selectedFilter: UnsafePointer<CChar>?
+) {
+    let p = player(ptr)
+    let streams = p.state.pendingSourceStreams
+    let groups = p.state.pendingSourceAddonGroups
+    let filter = selectedFilter.map { String(cString: $0) }
+    onMainSync {
+        p.state.sourceSelectedFilter = filter
+        p.state.sourceAddonGroups = groups
+        p.state.sourceStreams = streams
+        p.state.sourcesLoading = loading
+    }
+}
+
 @_cdecl("nuvio_player_set_sources_loading")
 public func nuvio_player_set_sources_loading(_ ptr: UnsafeMutableRawPointer, _ loading: Bool) {
     let p = player(ptr)
@@ -529,6 +642,7 @@ public func nuvio_player_add_source_stream(
     _ addonName: UnsafePointer<CChar>,
     _ addonId: UnsafePointer<CChar>,
     _ url: UnsafePointer<CChar>,
+    _ videoSize: Int64,
     _ isCurrent: Bool
 ) {
     let info = NuvioStreamInfo(
@@ -538,6 +652,7 @@ public func nuvio_player_add_source_stream(
         addonName: String(cString: addonName),
         addonId: String(cString: addonId),
         url: String(cString: url),
+        videoSize: videoSize,
         isCurrent: isCurrent
     )
     let p = player(ptr)
@@ -605,6 +720,75 @@ public func nuvio_player_add_episode(
     DispatchQueue.main.async { p.state.episodes.append(info) }
 }
 
+@_cdecl("nuvio_player_begin_episode_streams_data_update")
+public func nuvio_player_begin_episode_streams_data_update(_ ptr: UnsafeMutableRawPointer) {
+    let p = player(ptr)
+    p.state.pendingEpisodeStreams = []
+    p.state.pendingEpisodeAddonGroups = []
+}
+
+@_cdecl("nuvio_player_stage_episode_stream")
+public func nuvio_player_stage_episode_stream(
+    _ ptr: UnsafeMutableRawPointer,
+    _ id: UnsafePointer<CChar>,
+    _ label: UnsafePointer<CChar>,
+    _ subtitle: UnsafePointer<CChar>?,
+    _ addonName: UnsafePointer<CChar>,
+    _ addonId: UnsafePointer<CChar>,
+    _ url: UnsafePointer<CChar>,
+    _ videoSize: Int64,
+    _ isCurrent: Bool
+) {
+    let info = NuvioStreamInfo(
+        id: String(cString: id),
+        label: String(cString: label),
+        subtitle: subtitle.map { String(cString: $0) },
+        addonName: String(cString: addonName),
+        addonId: String(cString: addonId),
+        url: String(cString: url),
+        videoSize: videoSize,
+        isCurrent: isCurrent
+    )
+    player(ptr).state.pendingEpisodeStreams.append(info)
+}
+
+@_cdecl("nuvio_player_stage_episode_addon_group")
+public func nuvio_player_stage_episode_addon_group(
+    _ ptr: UnsafeMutableRawPointer,
+    _ id: UnsafePointer<CChar>,
+    _ addonName: UnsafePointer<CChar>,
+    _ addonId: UnsafePointer<CChar>,
+    _ isLoading: Bool,
+    _ hasError: Bool
+) {
+    let info = NuvioAddonGroupInfo(
+        id: String(cString: id),
+        addonName: String(cString: addonName),
+        addonId: String(cString: addonId),
+        isLoading: isLoading,
+        hasError: hasError
+    )
+    player(ptr).state.pendingEpisodeAddonGroups.append(info)
+}
+
+@_cdecl("nuvio_player_commit_episode_streams_data_update")
+public func nuvio_player_commit_episode_streams_data_update(
+    _ ptr: UnsafeMutableRawPointer,
+    _ loading: Bool,
+    _ selectedFilter: UnsafePointer<CChar>?
+) {
+    let p = player(ptr)
+    let streams = p.state.pendingEpisodeStreams
+    let groups = p.state.pendingEpisodeAddonGroups
+    let filter = selectedFilter.map { String(cString: $0) }
+    onMainSync {
+        p.state.episodeSelectedFilter = filter
+        p.state.episodeAddonGroups = groups
+        p.state.episodeStreams = streams
+        p.state.episodeStreamsLoading = loading
+    }
+}
+
 @_cdecl("nuvio_player_set_episode_streams_loading")
 public func nuvio_player_set_episode_streams_loading(_ ptr: UnsafeMutableRawPointer, _ loading: Bool) {
     let p = player(ptr)
@@ -626,6 +810,7 @@ public func nuvio_player_add_episode_stream(
     _ addonName: UnsafePointer<CChar>,
     _ addonId: UnsafePointer<CChar>,
     _ url: UnsafePointer<CChar>,
+    _ videoSize: Int64,
     _ isCurrent: Bool
 ) {
     let info = NuvioStreamInfo(
@@ -635,6 +820,7 @@ public func nuvio_player_add_episode_stream(
         addonName: String(cString: addonName),
         addonId: String(cString: addonId),
         url: String(cString: url),
+        videoSize: videoSize,
         isCurrent: isCurrent
     )
     let p = player(ptr)
@@ -688,5 +874,19 @@ public func nuvio_player_show_episode_streams(
         p.state.selectedEpisodeNumber = episode > 0 ? Int(episode) : nil
         p.state.selectedEpisodeTitle = t
         p.state.showEpisodeStreams = true
+    }
+}
+
+@_cdecl("nuvio_player_dismiss_panels")
+public func nuvio_player_dismiss_panels(_ ptr: UnsafeMutableRawPointer) {
+    let p = player(ptr)
+    DispatchQueue.main.async {
+        p.state.showSourcesPanel = false
+        p.state.showEpisodesPanel = false
+        p.state.showEpisodeStreams = false
+        p.state.showSubtitlePanel = false
+        p.state.showAudioPanel = false
+        p.state.showSubmitIntroPanel = false
+        p.state.controlsVisible = true
     }
 }
